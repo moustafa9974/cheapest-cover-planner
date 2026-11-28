@@ -195,11 +195,14 @@ def explain(plan: PlanResult, base: PlanResult, cfg: dict) -> list[str]:
         same_month = [o for o in opts if o.commodity == r.commodity and o.arrival == r.arrival_ym]
         alt = sorted((o for o in same_month if o.origin != r.origin), key=lambda o: o.total)
         bl = [o for o in same_month if o.origin == cfg["operations"]["baseline_origin"]]
-        why = f"{r.arrival}: {r.cargoes} cargo(es) of {r.commodity} from {r.origin} at ${r.landed_usd_t:,.1f}/t"
+        noun = "cargo" if r.cargoes == 1 else "cargoes"
+        why = f"{r.arrival}: {r.cargoes} {noun} of {r.commodity} from {r.origin} at ${r.landed_usd_t:,.1f}/t"
         if bl and bl[0].origin != r.origin:
-            why += f", ${bl[0].total - r.landed_usd_t:,.1f}/t cheaper than {bl[0].origin}"
+            why += f", ${bl[0].total - r.landed_usd_t:,.1f}/t below {bl[0].origin}"
         elif alt:
-            why += f", next best {alt[0].origin} is ${alt[0].total - r.landed_usd_t:,.1f}/t dearer"
+            why += f"; next best is {alt[0].origin} at ${alt[0].total - r.landed_usd_t:,.1f}/t more"
+        else:
+            why += "; the only origin in season"
         lines.append(why + ".")
     return lines
 
