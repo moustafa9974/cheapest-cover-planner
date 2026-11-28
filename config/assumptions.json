@@ -233,6 +233,7 @@
   "assistant": {
     "model": "claude-opus-5-5",
     "effort": "low",
-    "max_tokens": 4000
+    "max_tokens": 4000,
+    "gemini_model": "gemini-3.5-flash-lite"
   }
 }

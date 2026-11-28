@@ -287,15 +287,142 @@ def answer_offline(question: str, ctx: Context) -> str:
     return HELP
 
 
+# ---------------------------------------------------------------- Gemini (free tier) path
+TOOL_SPECS = [
+    ("get_market", "Latest front-month futures prices (USD/t) for corn, soybeans, meal, oil and USD/EGP.", {}),
+    ("get_cover_plan", "The optimal purchase plan: what to lock, origin, arrival month, total cost and savings.", {}),
+    ("get_landed_costs", "Landed cost per ton delivered to Egypt for every origin in one arrival month.",
+     {"commodity": "corn or soybeans", "arrival_month": "e.g. 2027-03 or March 2027"}),
+    ("get_store_or_lock", "Per month: is it cheaper to buy now and store, or lock that month's price today?",
+     {"commodity": "corn or soybeans"}),
+    ("get_crush_margin", "Soybean crush margin per month: crush imported beans or import meal and oil.", {}),
+    ("get_backtest_summary", "Historical check of buy-now-and-store versus lock-forward, same-day prices only.", {}),
+]
+
+# Never sent to a free-tier model: supplier names and negotiated quote components.
+PRIVATE_KEYS = {"premium", "freight", "source", "supplier", "premium_usd_t", "freight_usd_t"}
+
+
+def redact(obj):
+    if isinstance(obj, dict):
+        return {k: redact(v) for k, v in obj.items() if k not in PRIVATE_KEYS}
+    if isinstance(obj, list):
+        return [redact(v) for v in obj]
+    return obj
+
+
+def run_tool(name: str, args: dict, ctx: Context) -> dict:
+    a = args or {}
+    fns = {
+        "get_market": lambda: market(ctx),
+        "get_cover_plan": lambda: cover_plan(ctx),
+        "get_landed_costs": lambda: landed_costs(ctx, str(a.get("commodity", "corn")), str(a.get("arrival_month", ""))),
+        "get_store_or_lock": lambda: store_or_lock(ctx, str(a.get("commodity", "corn"))),
+        "get_crush_margin": lambda: crush(ctx),
+        "get_backtest_summary": lambda: backtest_summary(ctx),
+    }
+    return fns[name]() if name in fns else {"error": f"unknown tool {name}"}
+
+
+_NUM = re.compile(r"\d[\d,]*(?:\.\d+)?")
+
+
+def _nums(text: str) -> list[float]:
+    out = []
+    for n in _NUM.findall(text or ""):
+        try:
+            out.append(float(n.replace(",", "")))
+        except ValueError:
+            pass
+    return out
+
+
+def unsupported_numbers(reply: str, tool_text: str, question: str = "") -> set[float]:
+    """Numbers in the reply that no tool returned. Ignores years, day/month-sized integers and
+    numbers from the question; accepts tool numbers rounded to 1 decimal or to whole units,
+    and values shown in millions/thousands."""
+    allowed = set()
+    for f in _nums(tool_text) + _nums(question):
+        for v in (f, f / 1e6, f / 1e3):
+            allowed |= {round(v, 2), round(v, 1), float(round(v))}
+    bad = set()
+    for f in _nums(reply):
+        if (f == int(f) and f <= 31) or (f == int(f) and 2000 <= f <= 2100):
+            continue
+        if round(f, 2) not in allowed and round(f, 1) not in allowed and float(round(f)) not in allowed:
+            bad.add(f)
+    return bad
+
+
+def gemini_key() -> str | None:
+    return os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+
+
+def ask_gemini(question: str, ctx: Context, client=None, max_rounds: int = 4) -> str:
+    """Free-tier path. Gemini picks tools and words the answer; supplier names and quote
+    components are stripped before anything is sent; any number in the reply that the
+    engine did not produce makes the app return the engine's direct answer instead."""
+    from google import genai
+    from google.genai import types
+
+    model = ctx.cfg.get("assistant", {}).get("gemini_model", "gemini-3.5-flash-lite")
+    client = client or genai.Client(api_key=gemini_key())
+    decls = [types.FunctionDeclaration(
+        name=n, description=d,
+        parameters_json_schema={"type": "object",
+                                "properties": {k: {"type": "string", "description": v} for k, v in p.items()},
+                                "required": list(p)}) for n, d, p in TOOL_SPECS]
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM + "\nCopy numbers exactly as the tools return them.",
+        tools=[types.Tool(function_declarations=decls)],
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        temperature=0,
+    )
+    contents = [types.Content(role="user", parts=[types.Part.from_text(text=question)])]
+    tool_text = ""
+    for _ in range(max_rounds):
+        resp = client.models.generate_content(model=model, contents=contents, config=config)
+        calls = resp.function_calls or []
+        if not calls:
+            reply = (resp.text or "").strip()
+            if not tool_text or not reply or unsupported_numbers(reply, tool_text, question):
+                return answer_offline(question, ctx)
+            return reply
+        contents.append(resp.candidates[0].content)
+        parts = []
+        for c in calls:
+            data = redact(run_tool(c.name, dict(c.args or {}), ctx))
+            tool_text += json.dumps(data)
+            parts.append(types.Part.from_function_response(name=c.name, response={"result": data}))
+        contents.append(types.Content(role="user", parts=parts))
+    return answer_offline(question, ctx)
+
+
+# ---------------------------------------------------------------- routing
+def mode() -> str:
+    """Which brain answers: 'claude' (paid API), 'gemini' (free tier) or 'commands' (no AI)."""
+    if claude_available():
+        return "claude"
+    return "gemini" if gemini_key() else "commands"
+
+
 def answer(question: str, ctx: Context | None = None) -> tuple[str, str]:
-    """Returns (reply, mode) where mode is 'claude' or 'commands'."""
+    """Returns (reply, mode actually used)."""
     ctx = ctx or load_context()
     if claude_available():
         import anthropic
         try:
             return ask_claude(question, ctx), "claude"
-        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
-            pass  # credentials present but not valid: fall back to commands
-        except anthropic.APIConnectionError:
-            return answer_offline(question, ctx) + "\n(Claude unreachable; showing direct engine output.)", "commands"
+        except (anthropic.AuthenticationError, anthropic.PermissionDeniedError, anthropic.APIConnectionError):
+            pass  # fall through to the free options
+    if gemini_key():
+        from google.genai import errors as gerr
+        try:
+            return ask_gemini(question, ctx), "gemini"
+        except gerr.APIError as e:
+            note = ("Gemini free-tier limit reached; showing the engine's direct answer." if e.code == 429
+                    else "Gemini unavailable; showing the engine's direct answer.")
+            return answer_offline(question, ctx) + "\n(" + note + ")", "commands"
+        except Exception:  # noqa: BLE001 - network or SDK hiccup: never block an answer
+            return answer_offline(question, ctx) + "\n(Gemini unreachable; showing the engine's direct answer.)", "commands"
     return answer_offline(question, ctx), "commands"

@@ -106,6 +106,46 @@ number in a reply comes from the engine, never from the model. Server-side refus
 enabled. Without credentials it answers keyword commands (plan, cost corn March, store
 soybeans, crush, market, backtest).
 
+## Deploy for free (Streamlit Community Cloud + Gemini free tier)
+
+Everything below costs nothing.
+
+**1. Get a free Gemini key.** Go to aistudio.google.com, sign in, click "Get API key", create one.
+The assistant uses `gemini-3.5-flash-lite` (free tier; change `assistant.gemini_model` in
+`config/assumptions.json`, e.g. to `gemini-4-hydrogen`). Free-tier limits are per Google project
+and reset daily; when they run out, the app answers with the engine's direct output instead.
+
+**2. Deploy the dashboard.** Go to share.streamlit.io, sign in with GitHub, click "Create app":
+- Repository: `moustafa9974/cheapest-cover-planner`, branch `main`
+- Main file path: `app/streamlit_app.py`
+- Advanced settings: Python **3.11**, and in **Secrets** paste:
+
+```toml
+GEMINI_API_KEY = "your-gemini-key"
+```
+
+Click Deploy. You get a public link (`https://<name>.streamlit.app`) to share.
+
+**3. Free daily brief (optional).** In the GitHub repo: Settings > Secrets and variables >
+Actions, add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. The workflow in
+`.github/workflows/daily-brief.yml` runs Sunday-Thursday at 05:30 UTC, sends the brief to
+Telegram, and commits refreshed prices, which makes the Streamlit app redeploy with them. Run it
+by hand from the Actions tab to test.
+
+**Privacy.** Google states that free-tier content is used to improve its products. So the app
+never sends supplier names or quoted premiums/freight to Gemini, only engine results (landed
+totals, plan, margins), and uploaded offers stay in the browser session. For confidential use,
+switch to a paid key (Gemini paid tier or the Claude API), where content is not used for training.
+
+**What Streamlit Cloud cannot do:** run the Telegram question bot (apps sleep when idle and
+cannot run background jobs). The daily brief runs on GitHub Actions instead; the question bot
+needs a machine that stays on (`scripts/telegram_bot.py`).
+
+**Answer modes** (picked automatically): Claude if `ANTHROPIC_API_KEY` is set, else Gemini if
+`GEMINI_API_KEY` is set, else keyword commands. With Gemini, every number in a reply is checked
+against the engine's tool results; a reply with any unmatched number is replaced by the engine's
+direct answer.
+
 ## Setting up alerts and the bot
 
 ```powershell
@@ -170,13 +210,14 @@ coverplanner/offers.py    supplier offer template, upload and validation
 coverplanner/crush.py     soybean crush margin and board crush history
 coverplanner/alerts.py    daily snapshot, change detection, morning message
 coverplanner/notify.py    Telegram sending (standard library only)
-coverplanner/assistant.py Claude tool-use assistant + keyword fallback
+coverplanner/assistant.py Claude / Gemini tool-use assistant + keyword fallback
 app/streamlit_app.py      dashboard (8 tabs)
+.github/workflows/        free daily brief on GitHub Actions
 scripts/refresh_data.py   data refresh
 scripts/daily_run.py      morning brief: refresh, compare, send
 scripts/telegram_bot.py   Telegram question bot
-tests/                    24 tests (formulas, constraints, determinism, no-hindsight,
-                          offers, crush, alerts, assistant tool loop against a mock API)
+tests/                    29 tests (formulas, constraints, determinism, no-hindsight,
+                          offers, crush, alerts, Claude and Gemini tool loops on mocks)
 ```
 
 ## Next steps

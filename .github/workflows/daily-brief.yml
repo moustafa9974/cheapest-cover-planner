@@ -1,0 +1,62 @@
+# Free morning brief: GitHub Actions refreshes prices, reruns the engine, sends the brief to
+# Telegram, and commits the fresh prices so the Streamlit Cloud app redeploys with them.
+#
+# Setup (repo Settings > Secrets and variables > Actions > New repository secret):
+#   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+# Run it by hand any time from the Actions tab ("Run workflow").
+name: Daily brief
+
+on:
+  schedule:
+    - cron: "30 5 * * 0-4"   # 05:30 UTC = 07:30 Cairo in winter (08:30 in summer time), Sunday-Thursday
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-brief
+  cancel-in-progress: false
+
+jobs:
+  brief:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      # Yesterday's snapshot lives in the Actions cache, not in the public repo.
+      - name: Restore last snapshot
+        uses: actions/cache/restore@v4
+        with:
+          path: data/state
+          key: brief-state-${{ github.run_id }}
+          restore-keys: brief-state-
+
+      - name: Refresh prices and send brief
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scripts/daily_run.py
+
+      - name: Save snapshot
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/state
+          key: brief-state-${{ github.run_id }}
+
+      - name: Commit refreshed market data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/history data/live
+          git diff --cached --quiet || (git commit -m "Refresh market data" && git push)

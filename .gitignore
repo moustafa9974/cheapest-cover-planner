@@ -9,3 +9,4 @@ data/offers/
 data/state/
 data/alerts/
 .env
+.streamlit/secrets.toml

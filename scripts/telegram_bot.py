@@ -40,7 +40,7 @@ def main():
     if not os.environ.get("TELEGRAM_BOT_TOKEN"):
         sys.exit("Set TELEGRAM_BOT_TOKEN first (see the docstring at the top of this file).")
     ok = allowed()
-    mode = "Claude" if assistant.claude_available() else "keyword commands"
+    mode = {"claude": "Claude", "gemini": "Gemini free tier", "commands": "keyword commands"}[assistant.mode()]
     print(f"Bot running ({mode}). Allowed chats: {', '.join(sorted(ok)) or 'none yet'}. Ctrl+C to stop.")
     offset = 0
     while True:

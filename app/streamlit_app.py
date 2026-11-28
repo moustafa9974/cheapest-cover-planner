@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import html
+import os
 import sys
 from pathlib import Path
 
@@ -22,6 +23,14 @@ from coverplanner.data import build_live_curve, curve_dict, load_history, load_l
 from coverplanner.landed import option_matrix, options_frame  # noqa: E402
 from coverplanner.optimizer import PlanInputs, baseline, carry_decisions, explain, optimise  # noqa: E402
 from coverplanner.units import YM  # noqa: E402
+
+# Streamlit Cloud: API keys live in the app's Secrets; expose them to the engine as env vars.
+try:
+    for _k in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+        if _k in st.secrets and not os.environ.get(_k):
+            os.environ[_k] = str(st.secrets[_k])
+except Exception:  # noqa: BLE001 - no secrets file locally is fine
+    pass
 
 st.set_page_config(page_title="Cheapest Cover Planner", page_icon=str(ROOT / "assets" / "favicon.png"),
                    layout="wide", initial_sidebar_state="expanded")
@@ -648,8 +657,12 @@ with tab_ai:
                     f'<code>scripts/daily_run.py</code> each morning with Windows Task Scheduler.</div>',
                     unsafe_allow_html=True)
     with c2:
-        mode = "Claude" if assistant.claude_available() else "keyword commands"
+        mode = {"claude": "Claude", "gemini": "Gemini (free tier)", "commands": "keyword commands"}[assistant.mode()]
         section("Ask the planner", f"Mode: {mode}. Every figure comes from the planning engine, never from a guess.")
+        if assistant.mode() == "gemini":
+            st.caption("Free-tier Gemini may use prompts to improve Google products, so supplier names and quoted "
+                       "premiums/freight are never sent; only engine results are. Any reply whose numbers do not "
+                       "match the engine is replaced by the engine's direct answer.")
         if "chat" not in st.session_state:
             st.session_state.chat = []
         box = st.container(height=420, border=True)
