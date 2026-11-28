@@ -1,0 +1,5 @@
+.venv/
+__pycache__/
+.pytest_cache/
+.tmp/
+.streamlit_log.txt
