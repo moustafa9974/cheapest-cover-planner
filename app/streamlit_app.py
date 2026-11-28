@@ -16,7 +16,8 @@ import streamlit as st
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from coverplanner import backtest, load_config  # noqa: E402
+from coverplanner import DATA_DIR, alerts, assistant, backtest, load_config, notify, offers as offers_mod  # noqa: E402
+from coverplanner.crush import board_crush_history, crush_table  # noqa: E402
 from coverplanner.data import build_live_curve, curve_dict, load_history, load_live, refresh_history  # noqa: E402
 from coverplanner.landed import option_matrix, options_frame  # noqa: E402
 from coverplanner.optimizer import PlanInputs, baseline, carry_decisions, explain, optimise  # noqa: E402
@@ -115,6 +116,13 @@ html, body, [class*="css"], .stMarkdown, .stDataFrame, button, input, label, tex
 [data-testid="stDataFrame"] {{ border:1px solid {LINE}; border-radius:8px; overflow:hidden; }}
 [data-testid="stExpander"] details {{ border:1px solid {LINE}; border-radius:8px; background:{SURFACE}; }}
 .stButton button {{ border-radius:6px; font-weight:500; }}
+/* chat */
+.chat {{ display:flex; flex-direction:column; gap:10px; }}
+.msg {{ max-width:88%; padding:9px 13px; border-radius:8px; font-size:13.5px; line-height:1.5; color:{INK}; }}
+.msg small {{ display:block; font-size:10.5px; font-weight:600; letter-spacing:.08em; text-transform:uppercase;
+  color:{INK_3}; margin-bottom:3px; }}
+.msg.me {{ align-self:flex-end; background:#eaf1fb; border:1px solid #cfe0f5; }}
+.msg.bot {{ align-self:flex-start; background:{SURFACE}; border:1px solid {LINE}; }}
 .foot {{ margin-top:36px; padding-top:14px; border-top:1px solid {LINE}; font-size:12px; color:{INK_3}; }}
 </style>
 """, unsafe_allow_html=True)
@@ -248,6 +256,17 @@ inp = PlanInputs.from_config(cfg, start, {
 months = inp.month_list()
 as_of = pd.Timestamp(curve.as_of.max()).strftime("%d %b %Y")
 
+OFFERS = st.session_state.get("offers", [])
+OFF_ONLY = bool(st.session_state.get("offers_only", False)) and bool(OFFERS)
+if OFFERS:
+    NOTE = (f'<div class="note" style="border-left-color:{GOOD}"><b>Supplier offers active.</b> {len(OFFERS)} offer(s) '
+            f'replace the placeholder premium and freight for their origin and month'
+            f'{" (offered options only)" if OFF_ONLY else "; other options still use placeholders"}.</div>')
+else:
+    NOTE = ('<div class="note"><b>Data note.</b> CBOT futures and USD/EGP are live market data. Origin premiums, freight '
+            'and port fees are placeholder values; upload supplier quotes under Supplier offers.</div>')
+KW = dict(offers=OFFERS, offers_only=OFF_ONLY)
+
 # ------------------------------------------------------------------ header
 st.markdown(f"""
 <div class="hdr">
@@ -263,104 +282,106 @@ st.markdown(f"""
     <div class="chip"><small>Horizon</small><b>{months[0].label()} – {months[-1].label()}</b></div>
   </div>
 </div>
-<div class="note"><b>Data note.</b> CBOT futures and USD/EGP are live market data. Origin premiums, freight and port
-fees are placeholder values; replace them with supplier quotes under Assumptions.</div>
+{NOTE}
 """, unsafe_allow_html=True)
 
-tab_plan, tab_landed, tab_carry, tab_bt, tab_assume = st.tabs(
-    ["Procurement plan", "Landed cost", "Store or lock", "Backtest", "Assumptions"])
+tab_plan, tab_offers, tab_landed, tab_carry, tab_crush, tab_bt, tab_ai, tab_assume = st.tabs(
+    ["Procurement plan", "Supplier offers", "Landed cost", "Store or lock", "Crush margin", "Backtest",
+     "Alerts & assistant", "Assumptions"])
 
 # ------------------------------------------------------------------ plan
 with tab_plan:
-    plan = optimise(curves, cfg, inp, fx)
+    plan = optimise(curves, cfg, inp, fx, **KW)
     if plan.status != "Optimal":
         st.error(f"No plan satisfies these settings (solver status: {plan.status}). This usually means the silo "
-                 "cannot hold whole cargoes plus safety stock, or the monthly cargo limit is below demand. "
-                 "Increase silo capacity or the cargo limit, or reduce the cargo size.")
-        st.stop()
-    usual = baseline(curves, cfg, inp, fx)
-    sharp = baseline(curves, cfg, inp, fx, cheapest=True)
-    s_usual = usual.cost["net_cost_usd"] - plan.cost["net_cost_usd"]
-    s_sharp = sharp.cost["net_cost_usd"] - plan.cost["net_cost_usd"]
-    tons = plan.cost["tons_consumed"]
-    kpi_row([
-        ("Total plan cost", fmt_usd(plan.cost["net_cost_usd"]), f"{fmt_egp(plan.cost['net_cost_usd'] * fx)}", False),
-        (f"Saving vs {cfg['operations']['baseline_origin']} only", fmt_usd(s_usual),
-         f"{s_usual / tons:+,.2f} $/t  ·  {fmt_egp(s_usual * fx)}", s_usual > 0),
-        ("Saving vs cheapest-origin buyer", fmt_usd(s_sharp),
-         f"{s_sharp / tons:+,.2f} $/t  ·  {fmt_egp(s_sharp * fx)}", s_sharp > 0),
-        ("Volume covered", f"{tons:,.0f} t",
-         f"{int(plan.purchases.cargoes.sum())} cargoes over {months_n} months", False),
-    ])
-    if not usual.cost.get("fits_silo", True):
-        st.caption(f"The {cfg['operations']['baseline_origin']}-only benchmark would exceed silo capacity in at least one month.")
+                 "cannot hold whole cargoes plus safety stock, the monthly cargo limit is below demand, or the "
+                 "supplier offers do not cover every month. Adjust the settings or add offers.")
+    else:
+        usual = baseline(curves, cfg, inp, fx, **KW)
+        sharp = baseline(curves, cfg, inp, fx, cheapest=True, **KW)
+        s_usual = usual.cost["net_cost_usd"] - plan.cost["net_cost_usd"]
+        s_sharp = sharp.cost["net_cost_usd"] - plan.cost["net_cost_usd"]
+        tons = plan.cost["tons_consumed"]
+        kpi_row([
+            ("Total plan cost", fmt_usd(plan.cost["net_cost_usd"]), f"{fmt_egp(plan.cost['net_cost_usd'] * fx)}", False),
+            (f"Saving vs {cfg['operations']['baseline_origin']} only", fmt_usd(s_usual),
+             f"{s_usual / tons:+,.2f} $/t  ·  {fmt_egp(s_usual * fx)}", s_usual > 0),
+            ("Saving vs cheapest-origin buyer", fmt_usd(s_sharp),
+             f"{s_sharp / tons:+,.2f} $/t  ·  {fmt_egp(s_sharp * fx)}", s_sharp > 0),
+            ("Volume covered", f"{tons:,.0f} t",
+             f"{int(plan.purchases.cargoes.sum())} cargoes over {months_n} months", False),
+        ])
+        if not usual.cost.get("fits_silo", True):
+            st.caption(f"The {cfg['operations']['baseline_origin']}-only benchmark would exceed silo capacity in at least one month.")
 
-    section("Purchases to lock today", "Each line is priced off today's CBOT contract for its arrival month.")
-    show = plan.purchases.drop(columns=["arrival_ym"]).copy()
-    show["commodity"] = show["commodity"].str.title()
-    show = show.rename(columns={
-        "arrival": "Arrival", "commodity": "Commodity", "origin": "Origin", "cargoes": "Cargoes", "tons": "Tons",
-        "priced_off": "CBOT contract", "futures_usd_t": "Futures $/t", "premium_usd_t": "Premium $/t",
-        "freight_usd_t": "Freight $/t", "landed_usd_t": "Landed $/t", "landed_egp_t": "Landed EGP/t",
-        "value_usd": "Value $"})
-    st.dataframe(show, hide_index=True, use_container_width=True, column_config={
-        "Tons": st.column_config.NumberColumn(format="%,d"),
-        **{c: st.column_config.NumberColumn(format="%.1f") for c in ["Futures $/t", "Premium $/t", "Freight $/t", "Landed $/t"]},
-        "Landed EGP/t": st.column_config.NumberColumn(format="%,.0f"),
-        "Value $": st.column_config.NumberColumn(format="$%,.0f")})
+        section("Purchases to lock today", "Each line is priced off today's CBOT contract for its arrival month.")
+        show = plan.purchases.drop(columns=["arrival_ym"]).copy()
+        show["commodity"] = show["commodity"].str.title()
+        show = show.rename(columns={
+            "arrival": "Arrival", "commodity": "Commodity", "origin": "Origin", "cargoes": "Cargoes", "tons": "Tons",
+            "priced_off": "CBOT contract", "futures_usd_t": "Futures $/t", "premium_usd_t": "Premium $/t",
+            "freight_usd_t": "Freight $/t", "landed_usd_t": "Landed $/t", "landed_egp_t": "Landed EGP/t",
+            "value_usd": "Value $", "source": "Price source"})
+        st.dataframe(show, hide_index=True, use_container_width=True, column_config={
+            "Tons": st.column_config.NumberColumn(format="%,d"),
+            **{c: st.column_config.NumberColumn(format="%.1f") for c in ["Futures $/t", "Premium $/t", "Freight $/t", "Landed $/t"]},
+            "Landed EGP/t": st.column_config.NumberColumn(format="%,.0f"),
+            "Value $": st.column_config.NumberColumn(format="$%,.0f")})
 
-    section("Rationale")
-    rows = []
-    for line in explain(plan, usual, cfg):
-        month, rest = line.split(": ", 1)
-        rows.append(f"<div><b>{esc(month)}</b><span>{esc(rest[0].upper() + rest[1:])}</span></div>")
-    st.markdown(f'<div class="reasons">{"".join(rows)}</div>', unsafe_allow_html=True)
-
-    c1, c2 = st.columns([1.25, 1], gap="large")
-    with c1:
-        section("Silo utilisation", "Peak stock in the month, right after ships unload.")
-        sp = plan.stock.pivot(index="t", columns="commodity", values="peak_t")
-        fig = go.Figure()
-        for c in sp.columns:
-            fig.add_bar(x=[m.label() for m in months], y=sp[c], name=c.title(), marker_color=COMMODITY_COLOR[c],
-                        marker_line_color=SURFACE, marker_line_width=2,
-                        hovertemplate=f"{c.title()}: %{{y:,.0f}} t<extra></extra>")
-        fig.add_hline(y=inp.silo_t, line_dash="dot", line_color=INK_3, line_width=1,
-                      annotation_text=f"Capacity {inp.silo_t:,.0f} t", annotation_position="top left",
-                      annotation_font=dict(size=11, color=INK_3))
-        fig.update_layout(barmode="stack")
-        chart(style(fig, ytitle="Tons"))
-    with c2:
-        section("Exchange-rate sensitivity", "Dollar prices are locked; USD/EGP is shown as scenarios.")
+        section("Rationale")
         rows = []
-        for sh in cfg["fx"]["scenario_shifts_pct"]:
-            r = fx * (1 + sh / 100)
-            rows.append({"Scenario": "Current" if sh == 0 else f"{sh:+d}%", "USD/EGP": r,
-                         "Plan cost (EGP)": plan.cost["net_cost_usd"] * r,
-                         "Per ton (EGP)": plan.cost["net_usd_per_ton"] * r})
-        st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True, column_config={
-            "USD/EGP": st.column_config.NumberColumn(format="%.2f"),
-            "Plan cost (EGP)": st.column_config.NumberColumn(format="%,.0f"),
-            "Per ton (EGP)": st.column_config.NumberColumn(format="%,.0f")})
-        cb = plan.cost
-        st.markdown(f'<div class="finding"><b>Cost build-up</b><br>Purchases {fmt_usd(cb["purchases_usd"])}'
-                    f' + storage, interest and shrink {fmt_usd(cb["carry_usd"])}'
-                    f' − value of surplus closing stock {fmt_usd(cb["closing_stock_credit_usd"])}'
-                    f' = <b>{fmt_usd(cb["net_cost_usd"])}</b></div>', unsafe_allow_html=True)
+        for line in explain(plan, usual, cfg):
+            month, rest = line.split(": ", 1)
+            rows.append(f"<div><b>{esc(month)}</b><span>{esc(rest[0].upper() + rest[1:])}</span></div>")
+        st.markdown(f'<div class="reasons">{"".join(rows)}</div>', unsafe_allow_html=True)
+
+        c1, c2 = st.columns([1.25, 1], gap="large")
+        with c1:
+            section("Silo utilisation", "Peak stock in the month, right after ships unload.")
+            sp = plan.stock.pivot(index="t", columns="commodity", values="peak_t")
+            fig = go.Figure()
+            for c in sp.columns:
+                fig.add_bar(x=[m.label() for m in months], y=sp[c], name=c.title(), marker_color=COMMODITY_COLOR[c],
+                            marker_line_color=SURFACE, marker_line_width=2,
+                            hovertemplate=f"{c.title()}: %{{y:,.0f}} t<extra></extra>")
+            fig.add_hline(y=inp.silo_t, line_dash="dot", line_color=INK_3, line_width=1,
+                          annotation_text=f"Capacity {inp.silo_t:,.0f} t", annotation_position="top left",
+                          annotation_font=dict(size=11, color=INK_3))
+            fig.update_layout(barmode="stack")
+            chart(style(fig, ytitle="Tons"))
+        with c2:
+            section("Exchange-rate sensitivity", "Dollar prices are locked; USD/EGP is shown as scenarios.")
+            rows = []
+            for sh in cfg["fx"]["scenario_shifts_pct"]:
+                r = fx * (1 + sh / 100)
+                rows.append({"Scenario": "Current" if sh == 0 else f"{sh:+d}%", "USD/EGP": r,
+                             "Plan cost (EGP)": plan.cost["net_cost_usd"] * r,
+                             "Per ton (EGP)": plan.cost["net_usd_per_ton"] * r})
+            st.dataframe(pd.DataFrame(rows), hide_index=True, use_container_width=True, column_config={
+                "USD/EGP": st.column_config.NumberColumn(format="%.2f"),
+                "Plan cost (EGP)": st.column_config.NumberColumn(format="%,.0f"),
+                "Per ton (EGP)": st.column_config.NumberColumn(format="%,.0f")})
+            cb = plan.cost
+            st.markdown(f'<div class="finding"><b>Cost build-up</b><br>Purchases {fmt_usd(cb["purchases_usd"])}'
+                        f' + storage, interest and shrink {fmt_usd(cb["carry_usd"])}'
+                        f' − value of surplus closing stock {fmt_usd(cb["closing_stock_credit_usd"])}'
+                        f' = <b>{fmt_usd(cb["net_cost_usd"])}</b></div>', unsafe_allow_html=True)
 
 # ------------------------------------------------------------------ landed
 with tab_landed:
-    opts = options_frame(option_matrix(curves, cfg, months), fx)
+    opts = options_frame(option_matrix(curves, cfg, months, **KW), fx)
     com = st.radio("Commodity", list(cfg["commodities"]), horizontal=True, label_visibility="collapsed",
                    format_func=lambda c: cfg["commodities"][c]["label"], key="landed_com")
     sub = opts[opts.commodity == com]
     section("Landed cost by origin", "USD per ton delivered to an Egyptian port. Gaps mean the origin is out of season.")
     fig = go.Figure()
-    for o in cfg["origins"]:
-        s = sub[sub.origin == o].set_index("arrival").reindex([m.label() for m in months])
+    extra_cols = ["#e87ba4", "#008300", "#6250d6", "#e34948"]
+    for j, o in enumerate(list(dict.fromkeys(list(cfg["origins"]) + sorted(sub.origin.unique())))):
+        s = (sub[sub.origin == o].sort_values("landed_usd_t").drop_duplicates("arrival")
+             .set_index("arrival").reindex([m.label() for m in months]))
         if s["landed_usd_t"].notna().any():
             fig.add_scatter(x=s.index, y=s["landed_usd_t"], name=o, mode="lines+markers",
-                            line=dict(color=ORIGIN_COLOR[o], width=2),
+                            line=dict(color=ORIGIN_COLOR.get(o, extra_cols[j % len(extra_cols)]), width=2),
                             marker=dict(size=8, line=dict(width=2, color=SURFACE)),
                             hovertemplate=f"{o}: $%{{y:,.1f}}/t<extra></extra>")
     chart(style(fig, ytitle="$ per ton"))
@@ -375,12 +396,12 @@ with tab_landed:
                     hovertemplate=f"{n}: $%{{x:,.1f}}/t<extra></extra>")
     fig.update_layout(barmode="stack")
     chart(style(fig, height=110 + 56 * max(len(one), 1), hover="y unified"))
-    tbl = one[["origin", "contract", "futures", "premium", "freight", "insurance", "port", "duty", "bank",
+    tbl = one[["origin", "source", "contract", "futures", "premium", "freight", "insurance", "port", "duty", "bank",
                "landed_usd_t", "landed_egp_t"]].sort_values("landed_usd_t")
-    tbl.columns = ["Origin", "CBOT contract", "Futures", "Premium", "Freight", "Insurance", "Port", "Duty",
+    tbl.columns = ["Origin", "Price source", "CBOT contract", "Futures", "Premium", "Freight", "Insurance", "Port", "Duty",
                    "Bank/LC", "Landed $/t", "Landed EGP/t"]
     st.dataframe(tbl, hide_index=True, use_container_width=True, column_config={
-        **{c: st.column_config.NumberColumn(format="%.2f") for c in tbl.columns[2:-1]},
+        **{c: st.column_config.NumberColumn(format="%.2f") for c in tbl.columns[3:-1]},
         "Landed EGP/t": st.column_config.NumberColumn(format="%,.0f")})
 
 # ------------------------------------------------------------------ carry
@@ -388,7 +409,7 @@ with tab_carry:
     section("Buy now and store, or lock the later month?",
             "If the later month costs more than storage, interest and shrink combined, buying now is cheaper. "
             "Otherwise lock the later month today. Both prices are tradable now.")
-    cd = carry_decisions(curves, cfg, months)
+    cd = carry_decisions(curves, cfg, months, **KW)
     com2 = st.radio("Commodity", list(cfg["commodities"]), horizontal=True, label_visibility="collapsed",
                     format_func=lambda c: cfg["commodities"][c]["label"], key="carry_com")
     cs = cd[cd.commodity == com2]
@@ -493,6 +514,165 @@ with tab_assume:
         st.session_state.cfg = new
         st.rerun()
     st.caption("Changes apply to this session. To make them permanent, edit config/assumptions.json.")
+
+
+# ------------------------------------------------------------------ supplier offers
+with tab_offers:
+    section("Supplier offers", "Upload the premiums and freight suppliers actually quoted. They replace the placeholder "
+                               "values for the same commodity, origin and arrival month, and every tab recalculates.")
+    c1, c2 = st.columns([1, 1.4], gap="large")
+    with c1:
+        st.download_button("Download offer template (Excel)", offers_mod.template_xlsx(start, cfg),
+                           file_name="supplier_offers_template.xlsx", use_container_width=True,
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        up = st.file_uploader("Upload offers (.xlsx or .csv)", type=["xlsx", "csv"], key="offer_upload")
+        if up is not None and st.session_state.get("offer_file") != (up.name, up.size):
+            try:
+                good, errs = offers_mod.parse(offers_mod.read_file(up.name, up.getvalue()), cfg)
+            except Exception as e:  # noqa: BLE001 - unreadable file
+                good, errs = [], [f"Could not read the file: {e}"]
+            st.session_state.offers, st.session_state.offer_errors = good, errs
+            st.session_state.offer_file = (up.name, up.size)
+            st.rerun()
+        st.toggle("Use offered options only", key="offers_only",
+                  help="Off: offers replace placeholders where they exist, placeholders fill the gaps. "
+                       "On: the plan may only buy what suppliers actually offered.")
+        b1, b2 = st.columns(2)
+        if b1.button("Clear offers", use_container_width=True, disabled=not OFFERS):
+            for k in ("offers", "offer_errors", "offer_file"):
+                st.session_state.pop(k, None)
+            st.rerun()
+        if b2.button("Use for daily brief", use_container_width=True, disabled=not OFFERS,
+                     help="Saves these offers to data/offers/latest.xlsx so the morning run and the bot use them."):
+            (DATA_DIR / "offers").mkdir(parents=True, exist_ok=True)
+            save_df = offers_mod.to_frame(OFFERS)
+            save_df.insert(2, "arrival_month", [f"{o.arrival.year}-{o.arrival.month:02d}" for o in OFFERS])
+            save_df.drop(columns=["arrival"]).to_excel(DATA_DIR / "offers" / "latest.xlsx", index=False)
+            st.success("Saved. The daily brief and the assistant will use these offers.")
+    with c2:
+        errs = st.session_state.get("offer_errors", [])
+        if OFFERS:
+            st.markdown(f'<div class="finding"><b>{len(OFFERS)} offer(s) loaded</b>'
+                        f'{f" · {len(errs)} row(s) skipped" if errs else ""}</div>', unsafe_allow_html=True)
+            of = offers_mod.to_frame(OFFERS)
+            of.columns = ["Commodity", "Origin", "Arrival", "Premium $/t", "Freight $/t", "Max cargoes", "Supplier",
+                          "Valid until"]
+            st.dataframe(of, hide_index=True, use_container_width=True)
+        else:
+            st.markdown('<div class="finding"><b>No offers loaded.</b> Download the template, overwrite the example '
+                        'rows with real quotes, and upload it here. Required columns: commodity, origin, '
+                        'arrival_month (YYYY-MM), premium_usd_t, freight_usd_t.</div>', unsafe_allow_html=True)
+        if errs:
+            with st.expander(f"Rows skipped ({len(errs)})", expanded=True):
+                for e in errs:
+                    st.markdown(f"- {esc(e)}")
+
+# ------------------------------------------------------------------ crush
+with tab_crush:
+    cr_cfg = cfg["crush"]
+    section("Crush imported beans, or import meal and oil?",
+            "Plant margin = meal and oil valued at import parity, minus landed bean cost and processing. "
+            "Positive means crushing beats buying the products.")
+    with st.expander("Crush settings"):
+        k1, k2, k3 = st.columns(3)
+        cr_cfg["plant_yield"]["soymeal"] = k1.number_input(
+            "Meal yield (t per t beans)", 0.5, 0.9, float(cr_cfg["plant_yield"]["soymeal"]), 0.005, format="%.3f")
+        cr_cfg["plant_yield"]["soyoil"] = k2.number_input(
+            "Oil yield (t per t beans)", 0.1, 0.25, float(cr_cfg["plant_yield"]["soyoil"]), 0.005, format="%.3f")
+        cr_cfg["processing_usd_t"] = k3.number_input(
+            "Processing cost $/t beans", 0.0, 150.0, float(cr_cfg["processing_usd_t"]), 1.0)
+        for p, col in (("soymeal", k1), ("soyoil", k2)):
+            pc = cr_cfg["products"][p]
+            pc["premium_usd_t"] = col.number_input(f"{pc['label']} premium $/t", -100.0, 300.0,
+                                                   float(pc["premium_usd_t"]), 1.0)
+            pc["freight_usd_t"] = col.number_input(f"{pc['label']} freight $/t", 0.0, 200.0,
+                                                   float(pc["freight_usd_t"]), 1.0)
+    ct = crush_table(curves, cfg, months, **KW, cargo_t=cargo)
+    if ct.empty:
+        st.info("No soybean, meal and oil prices available for the planning months.")
+    else:
+        hist_bc = board_crush_history(_history(), cfg)
+        med = float(hist_bc.board_crush.median()) if not hist_bc.empty else float("nan")
+        r0 = ct.iloc[0]
+        kpi_row([
+            (f"Plant margin · {r0.month}", f"{r0.plant_margin:,.1f} $/t", r0.decision, r0.plant_margin > 0),
+            (f"Per {cargo:,.0f} t cargo of beans", fmt_usd(r0.plant_margin * cargo),
+             fmt_egp(r0.plant_margin * cargo * fx), False),
+            ("Board crush (CBOT)", f"{r0.board_crush:,.1f} $/t",
+             f"Median since {hist_bc.date.min().year}: {med:,.1f} $/t" if not hist_bc.empty else "", False),
+            ("Meal made in-house", f"{r0.meal_via_crush:,.0f} $/t",
+             f"{r0.meal_saving_vs_import:+,.1f} $/t vs importing meal", r0.meal_saving_vs_import > 0),
+        ])
+        c1, c2 = st.columns(2, gap="large")
+        with c1:
+            section("Plant margin by month", "USD per ton of beans crushed.")
+            fig = go.Figure()
+            fig.add_bar(x=ct.month, y=ct.plant_margin, name="Plant margin",
+                        marker_color=["#1c5cab" if v > 0 else "#e34948" for v in ct.plant_margin],
+                        marker_line_width=0, hovertemplate="%{x}: $%{y:,.1f}/t<extra></extra>")
+            fig.add_hline(y=0, line_color=INK_3, line_width=1)
+            chart(style(fig, height=300, ytitle="$ per ton of beans", hover="closest"))
+        with c2:
+            section("Board crush history", "Front-month CBOT crush value, USD per ton of beans.")
+            fig = go.Figure()
+            if not hist_bc.empty:
+                fig.add_scatter(x=hist_bc.date, y=hist_bc.board_crush, name="Board crush", mode="lines",
+                                line=dict(color="#2a78d6", width=1.5), hovertemplate="$%{y:,.1f}/t<extra></extra>")
+                fig.add_hline(y=med, line_dash="dot", line_color=INK_3, line_width=1,
+                              annotation_text=f"Median {med:,.0f}", annotation_position="top left",
+                              annotation_font=dict(size=11, color=INK_3))
+            chart(style(fig, height=300, ytitle="$ per ton of beans"))
+        out = ct.drop(columns=["margin_per_cargo"]).rename(columns={
+            "month": "Month", "bean_origin": "Bean origin", "bean_landed": "Beans landed", "meal_futures": "Meal CBOT",
+            "oil_futures": "Oil CBOT", "meal_import_parity": "Meal import parity",
+            "oil_import_parity": "Oil import parity", "board_crush": "Board crush", "product_value": "Products value",
+            "processing": "Processing", "plant_margin": "Plant margin", "meal_via_crush": "Meal via crush",
+            "meal_saving_vs_import": "Meal saving", "decision": "Decision"})
+        st.dataframe(out, hide_index=True, use_container_width=True, column_config={
+            c: st.column_config.NumberColumn(format="%.1f") for c in out.columns
+            if c not in ("Month", "Bean origin", "Decision")})
+        st.caption("All values USD per metric ton. Yields, processing cost, and meal/oil premiums and freight are "
+                   "placeholders; set them under Crush settings.")
+
+# ------------------------------------------------------------------ alerts & assistant
+with tab_ai:
+    c1, c2 = st.columns([1, 1.1], gap="large")
+    with c1:
+        section("Morning brief", "What the daily run sends. Alerts fire only when a decision changes.")
+        cur = alerts.snapshot(curve, curves, fx, cfg, **KW)
+        prev = alerts.load_previous()
+        st.code(alerts.message(cur, alerts.diff(prev, cur, cfg)), language=None, wrap_lines=True)
+        st.caption(f"Compared with the run of {prev['as_of']}." if prev else "No previous run saved yet.")
+        tg = "connected" if notify.configured() else "not configured (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)"
+        st.markdown(f'<div class="finding"><b>Telegram:</b> {tg}<br><b>Schedule:</b> run '
+                    f'<code>scripts/daily_run.py</code> each morning with Windows Task Scheduler.</div>',
+                    unsafe_allow_html=True)
+    with c2:
+        mode = "Claude" if assistant.claude_available() else "keyword commands"
+        section("Ask the planner", f"Mode: {mode}. Every figure comes from the planning engine, never from a guess.")
+        if "chat" not in st.session_state:
+            st.session_state.chat = []
+        box = st.container(height=420, border=True)
+        with box:
+            if not st.session_state.chat:
+                st.caption("Try: What should we lock today? · Cost corn March · Store soybeans · Crush")
+            msgs = "".join(
+                f'<div class="msg {"me" if role == "user" else "bot"}"><small>{"You" if role == "user" else "Planner"}'
+                f'</small>{esc(text).replace(chr(10), "<br>")}</div>' for role, text in st.session_state.chat)
+            st.markdown(f'<div class="chat">{msgs}</div>', unsafe_allow_html=True)
+        with st.form("ask", clear_on_submit=True, border=False):
+            q = st.text_input("Question", placeholder="Ask about the plan, landed cost, storing or crush margin",
+                              label_visibility="collapsed")
+            sent = st.form_submit_button("Ask", type="primary")
+        if sent and q.strip():
+            ctx = assistant.Context(cfg, curve, fx, OFFERS)
+            with st.spinner("Working it out"):
+                reply, _m = assistant.answer(q, ctx)
+            st.session_state.chat += [("user", q), ("assistant", reply)]
+            st.rerun()
+        if st.session_state.chat and st.button("Clear conversation"):
+            st.session_state.chat = []
+            st.rerun()
 
 st.markdown('<div class="foot">Deterministic model: every figure uses prices lockable on the decision day. '
             'CBOT futures and USD/EGP via Yahoo Finance (delayed). Not an execution or trading system.</div>',

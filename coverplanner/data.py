@@ -16,13 +16,13 @@ from datetime import date
 import pandas as pd
 
 from . import DATA_DIR, load_config
-from .units import YM, contract_ticker, cents_bu_to_usd_t
+from .units import YM, contract_ticker, quote_to_usd_t
 
 LIVE_CURVE = DATA_DIR / "live" / "curve.csv"
 LIVE_FX = DATA_DIR / "live" / "fx.csv"
 HISTORY = DATA_DIR / "history" / "prices.csv"
 
-FRONT_TICKERS = {"corn": "ZC=F", "soybeans": "ZS=F"}
+FRONT_TICKERS = {"corn": "ZC=F", "soybeans": "ZS=F", "soymeal": "ZM=F", "soyoil": "ZL=F"}
 
 
 def _quiet():
@@ -46,7 +46,8 @@ def _history(ticker: str) -> pd.Series:
 
 def _contract_universe(cfg: dict, first: YM, last: YM) -> list[tuple[str, YM, str]]:
     out = []
-    for com, c in cfg["commodities"].items():
+    products = {**cfg["commodities"], **cfg.get("crush", {}).get("products", {})}
+    for com, c in products.items():
         i = first
         while i <= last:
             if i.month in c["contract_months"]:
@@ -87,8 +88,8 @@ def build_live_curve(cfg: dict | None = None, history: pd.DataFrame | None = Non
             continue
         rows.append({
             "commodity": com, "contract": f"{cym.year}-{cym.month:02d}", "ticker": tk,
-            "price_cents_bu": float(last["close"]),
-            "price_usd_t": round(cents_bu_to_usd_t(float(last["close"]), com), 2),
+            "price_quote": float(last["close"]),
+            "price_usd_t": round(quote_to_usd_t(float(last["close"]), com), 2),
             "as_of": last["date"].date().isoformat(),
         })
     curve = pd.DataFrame(rows)

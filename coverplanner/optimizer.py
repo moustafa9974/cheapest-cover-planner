@@ -115,19 +115,22 @@ def _purchase_frame(cargoes: dict[int, int], options: list[Landed], inp: PlanInp
                      "priced_off": o.contract.label(), "futures_usd_t": o.futures,
                      "premium_usd_t": o.premium, "freight_usd_t": o.freight,
                      "landed_usd_t": o.total, "landed_egp_t": o.total * fx,
-                     "value_usd": n * inp.cargo_t * o.total})
+                     "value_usd": n * inp.cargo_t * o.total, "source": o.source})
     return pd.DataFrame(rows)
 
 
 def optimise(curves: dict[str, dict[YM, float]], cfg: dict, inp: PlanInputs, fx: float,
-             time_limit: int = 30) -> PlanResult:
+             time_limit: int = 30, offers: list | None = None, offers_only: bool = False) -> PlanResult:
     months = inp.month_list()
-    options = option_matrix(curves, cfg, months)
+    options = option_matrix(curves, cfg, months, offers, offers_only)
+    if not options:
+        return PlanResult("No options", pd.DataFrame(), pd.DataFrame(), {}, options)
     carry = _carry_rates(options, cfg)
     S = inp.cargo_t
     prob = pulp.LpProblem("cheapest_cover", pulp.LpMinimize)
-    x = {i: pulp.LpVariable(f"x{i}", lowBound=0, upBound=inp.max_cargoes, cat="Integer")
-         for i in range(len(options))}
+    x = {i: pulp.LpVariable(f"x{i}", lowBound=0, cat="Integer",
+                            upBound=inp.max_cargoes if o.max_cargoes is None else min(inp.max_cargoes, o.max_cargoes))
+         for i, o in enumerate(options)}
     stock = {(c, t): pulp.LpVariable(f"s_{c}_{t}", lowBound=inp.safety[c])
              for c in cfg["commodities"] for t in range(len(months))}
     extra = {c: pulp.LpVariable(f"extra_{c}", lowBound=0, upBound=S) for c in cfg["commodities"]}
@@ -160,28 +163,38 @@ def optimise(curves: dict[str, dict[YM, float]], cfg: dict, inp: PlanInputs, fx:
 
 
 def baseline(curves: dict[str, dict[YM, float]], cfg: dict, inp: PlanInputs, fx: float,
-             origin: str | None = None, cheapest: bool = False) -> PlanResult:
+             origin: str | None = None, cheapest: bool = False,
+             offers: list | None = None, offers_only: bool = False) -> PlanResult:
     """Just-in-time benchmark: each month buy just enough cargoes.
     cheapest=False -> always from the usual origin (cheapest open one if out of season).
     cheapest=True  -> from the cheapest open origin that month (a sharp buyer, no optimizer)."""
     origin = None if cheapest else (origin or cfg["operations"]["baseline_origin"])
     months = inp.month_list()
-    options = option_matrix(curves, cfg, months)
+    options = option_matrix(curves, cfg, months, offers, offers_only)
     carry = _carry_rates(options, cfg)
     cargoes: dict[int, int] = {}
+    covered = True
     for c in cfg["commodities"]:
         s = inp.opening[c]
         for t, m in enumerate(months):
             need = inp.safety[c] + inp.demand[c][t] - s
             n = max(0, math.ceil(need / inp.cargo_t - 1e-9))
-            cands = [i for i, o in enumerate(options) if o.commodity == c and o.arrival == m]
-            pick = [i for i in cands if options[i].origin == origin] or sorted(cands, key=lambda i: options[i].total)
-            if n and pick:
-                cargoes[pick[0]] = cargoes.get(pick[0], 0) + n
-            s += n * inp.cargo_t - inp.demand[c][t]
+            cands = sorted((i for i, o in enumerate(options) if o.commodity == c and o.arrival == m),
+                           key=lambda i: (options[i].origin != origin, options[i].total))
+            bought = 0
+            for i in cands:                      # usual origin first, then cheapest; respect offer caps
+                if bought >= n:
+                    break
+                cap = options[i].max_cargoes
+                take = n - bought if cap is None else min(n - bought, cap - cargoes.get(i, 0))
+                if take > 0:
+                    cargoes[i] = cargoes.get(i, 0) + take
+                    bought += take
+            covered &= bought >= n
+            s += bought * inp.cargo_t - inp.demand[c][t]
     stock_df, cost = _evaluate(cargoes, options, inp, cfg, carry)
     silo_ok = (stock_df.groupby("t")["peak_t"].sum() <= inp.silo_t + 1e-6).all()
-    cost["fits_silo"] = bool(silo_ok)
+    cost["fits_silo"] = bool(silo_ok) and covered
     return PlanResult("Baseline", _purchase_frame(cargoes, options, inp, fx), stock_df, cost, options)
 
 
@@ -207,10 +220,11 @@ def explain(plan: PlanResult, base: PlanResult, cfg: dict) -> list[str]:
     return lines
 
 
-def carry_decisions(curves: dict[str, dict[YM, float]], cfg: dict, months: list[YM]) -> pd.DataFrame:
+def carry_decisions(curves: dict[str, dict[YM, float]], cfg: dict, months: list[YM],
+                    offers: list | None = None, offers_only: bool = False) -> pd.DataFrame:
     """Simple cash-and-carry view per commodity & month (cheapest open origin each way):
     buy for the first month and store, or lock the later month now?"""
-    opts = option_matrix(curves, cfg, months)
+    opts = option_matrix(curves, cfg, months, offers, offers_only)
     rows = []
     for c in cfg["commodities"]:
         first = [o for o in opts if o.commodity == c and o.arrival == months[0]]

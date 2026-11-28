@@ -28,6 +28,8 @@ class Landed:
     port: float
     duty: float
     bank: float
+    source: str = "placeholder"          # "placeholder" or "offer: <supplier>"
+    max_cargoes: int | None = None       # cap from a supplier offer
 
     @property
     def fob(self) -> float:
@@ -47,11 +49,13 @@ class Landed:
 
 
 def landed_cost(commodity: str, origin: str, futures_usd_t: float, cfg: dict,
-                arrival: YM, contract: YM) -> Landed:
-    o = cfg["origins"][origin]
+                arrival: YM, contract: YM, premium: float | None = None, freight: float | None = None,
+                source: str = "placeholder", max_cargoes: int | None = None) -> Landed:
     c = cfg["costs"]
-    premium = float(o["premium_usd_t"][commodity])
-    freight = float(o["freight_usd_t"])
+    if premium is None or freight is None:
+        o = cfg["origins"][origin]
+        premium = float(o["premium_usd_t"][commodity]) if premium is None else premium
+        freight = float(o["freight_usd_t"]) if freight is None else freight
     cfr = futures_usd_t + premium + freight
     insurance = cfr * c["insurance_pct_of_cfr"] / 100
     cif = cfr + insurance
@@ -61,6 +65,7 @@ def landed_cost(commodity: str, origin: str, futures_usd_t: float, cfg: dict,
         port=float(c["port_and_discharge_usd_t"]),
         duty=cif * c["import_duty_pct"] / 100,
         bank=cif * c["bank_lc_fee_pct"] / 100,
+        source=source, max_cargoes=max_cargoes,
     )
 
 
@@ -77,8 +82,14 @@ def carry_per_ton_month(landed_usd_t: float, cfg: dict) -> float:
             + landed_usd_t * c["shrink_pct_month"] / 100)
 
 
-def option_matrix(curves: dict[str, dict[YM, float]], cfg: dict, months: list[YM]) -> list[Landed]:
-    """Every available (commodity, origin, arrival month) option priced off today's curve."""
+def option_matrix(curves: dict[str, dict[YM, float]], cfg: dict, months: list[YM],
+                  offers: list | None = None, offers_only: bool = False) -> list[Landed]:
+    """Every available (commodity, origin, arrival month) option priced off today's curve.
+
+    Supplier offers (coverplanner.offers.Offer) replace the placeholder for the same
+    commodity/origin/month; with offers_only=True placeholders are dropped entirely."""
+    offers = offers or []
+    quoted = {(o.commodity, o.origin, o.arrival) for o in offers}
     out = []
     for com, ccfg in cfg["commodities"].items():
         curve = curves.get(com, {})
@@ -86,8 +97,14 @@ def option_matrix(curves: dict[str, dict[YM, float]], cfg: dict, months: list[YM
             k = covering_contract(arr, ccfg["contract_months"])
             if k not in curve:
                 continue
+            for of in offers:
+                if of.commodity == com and of.arrival == arr:
+                    out.append(landed_cost(com, of.origin, curve[k], cfg, arr, k, of.premium_usd_t,
+                                           of.freight_usd_t, f"offer: {of.supplier or 'unnamed'}", of.max_cargoes))
+            if offers_only:
+                continue
             for origin in cfg["origins"]:
-                if is_available(com, origin, arr.month, cfg):
+                if (com, origin, arr) not in quoted and is_available(com, origin, arr.month, cfg):
                     out.append(landed_cost(com, origin, curve[k], cfg, arr, k))
     return out
 

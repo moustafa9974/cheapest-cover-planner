@@ -15,6 +15,9 @@ EGP, and protect a thin margin.
 | Should we buy now and store, or lock the later month now? | **Buy now or lock?** tab |
 | Would this rule have saved money in the past? | **Backtest** tab |
 | What happens to our EGP cost if the pound moves? | FX scenarios on the **Plan** tab |
+| What does the plan look like with the quotes we actually received? | **Supplier offers** tab |
+| Should we crush imported beans or import meal and oil? | **Crush margin** tab |
+| What changed since yesterday, and can I just ask? | **Alerts & assistant** tab, daily brief, Telegram bot |
 
 ## Run it
 
@@ -71,6 +74,57 @@ It is compared with two benchmarks:
 quoted that day, it compares "buy the nearby contract and store" with "lock the later contract",
 using only that day's prices. Both are lockable on the day, so there is no hindsight.
 
+**5. Supplier offers** (`coverplanner/offers.py`): download the Excel template from the
+Supplier offers tab, fill one row per quote (commodity, origin, arrival month, premium, freight,
+optional cargo limit, supplier, expiry), and upload it. Offers replace the placeholder for the
+same commodity/origin/month; switch on "offered options only" to plan strictly from real quotes.
+Bad rows are skipped with the reason (unknown commodity, expired offer, implausible numbers).
+"Use for daily brief" saves them to `data/offers/latest.xlsx` for the morning run and the bot.
+Offers are company data: `data/offers/` is git-ignored.
+
+**6. Crush margin** (`coverplanner/crush.py`)
+
+```
+Board crush ($/t beans)  = meal futures x 0.733 + oil futures x 0.183 - bean futures
+Plant margin ($/t beans) = meal import parity x meal yield + oil import parity x oil yield
+                           - landed bean cost - processing cost
+```
+
+Import parity = what the same meal/oil would cost delivered to Egypt. Positive margin means
+crushing imported beans beats importing the products. Meal (ZM) and oil (ZL) curves are live;
+yields, processing cost and meal/oil premiums and freight are placeholders (editable in the tab).
+
+**7. Daily brief and alerts** (`coverplanner/alerts.py`, `scripts/daily_run.py`): refreshes
+prices, reruns everything, compares with yesterday's snapshot and lists only what changed:
+cheapest origin switched, store-or-lock flipped, crush-or-import flipped, futures or USD/EGP
+moved more than 2%. Sends to Telegram when configured, and always saves to `data/alerts/`.
+
+**8. Assistant** (`coverplanner/assistant.py`, `scripts/telegram_bot.py`): ask in English or
+Arabic, in the dashboard or on Telegram. With Claude credentials, Claude (Opus 5.5, low effort)
+reads the question and calls six tools that run the same engine as the dashboard, so every
+number in a reply comes from the engine, never from the model. Server-side refusal fallback is
+enabled. Without credentials it answers keyword commands (plan, cost corn March, store
+soybeans, crush, market, backtest).
+
+## Setting up alerts and the bot
+
+```powershell
+# 1. Telegram: create a bot with @BotFather, then set (current user, persists):
+setx TELEGRAM_BOT_TOKEN "<token from BotFather>"
+setx TELEGRAM_CHAT_ID "<your chat id>"
+setx TELEGRAM_ALLOWED_CHAT_IDS "<comma-separated chat ids allowed to ask questions>"
+# 2. Optional, for natural-language answers:
+setx ANTHROPIC_API_KEY "<your Claude API key>"
+# 3. Try it:
+.venv\Scripts\python scripts\daily_run.py --dry-run
+.venv\Scripts\python scripts\telegram_bot.py
+# 4. Schedule the morning brief (weekdays 07:30):
+schtasks /Create /TN "CoverPlannerBrief" /SC WEEKLY /D SUN,MON,TUE,WED,THU /ST 07:30 /TR "\"%CD%\.venv\Scripts\python.exe\" \"%CD%\scripts\daily_run.py\""
+```
+
+Only chats on the allow-list get answers; others are told their chat id so an admin can add
+them deliberately. Keep tokens in environment variables, never in files.
+
 ## What the real data says today (Nov 2026)
 
 - **Backtest, Oct 2024 → Nov 2026** (169 decision points): locking forward beat buying early
@@ -112,14 +166,23 @@ coverplanner/data.py      download + cache prices (data/)
 coverplanner/landed.py    landed cost, seasons, carry cost
 coverplanner/optimizer.py MILP plan, benchmarks, explanations, carry rule
 coverplanner/backtest.py  no-hindsight historical check
-app/streamlit_app.py      dashboard
-scripts/refresh_data.py   daily data refresh
-tests/                    11 tests (formulas, constraints, determinism, no-hindsight)
+coverplanner/offers.py    supplier offer template, upload and validation
+coverplanner/crush.py     soybean crush margin and board crush history
+coverplanner/alerts.py    daily snapshot, change detection, morning message
+coverplanner/notify.py    Telegram sending (standard library only)
+coverplanner/assistant.py Claude tool-use assistant + keyword fallback
+app/streamlit_app.py      dashboard (8 tabs)
+scripts/refresh_data.py   data refresh
+scripts/daily_run.py      morning brief: refresh, compare, send
+scripts/telegram_bot.py   Telegram question bot
+tests/                    24 tests (formulas, constraints, determinism, no-hindsight,
+                          offers, crush, alerts, assistant tool loop against a mock API)
 ```
 
 ## Next steps
 
-- Run `scripts/refresh_data.py` daily (Windows Task Scheduler) and send alerts when a choice flips.
-- A WhatsApp/Telegram assistant: the AI understands the question, the optimizer gives the numbers.
-- Add the EGP financing case and the soybean crush margin (meal + oil vs beans).
+- Coverage and exposure tracker: what is already bought, % covered, mark-to-market.
+- What-if stress test and "why did our cost change" attribution.
+- WhatsApp delivery (needs a Meta Business account; Telegram works today).
+- Add the EGP financing case; port/demurrage constraints; feed formulation.
 - Silo temperature sensors (ESP32) to cut spoilage.

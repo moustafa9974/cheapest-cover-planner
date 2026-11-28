@@ -3,3 +3,9 @@ __pycache__/
 .pytest_cache/
 .tmp/
 .streamlit_log.txt
+
+# company data - never commit
+data/offers/
+data/state/
+data/alerts/
+.env

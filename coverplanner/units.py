@@ -14,9 +14,23 @@ MONTH_CODES = {1: "F", 2: "G", 3: "H", 4: "J", 5: "K", 6: "M",
                7: "N", 8: "Q", 9: "U", 10: "V", 11: "X", 12: "Z"}
 
 
+SHORT_TONS_PER_TON = 1.1023113
+LB_PER_TON = 2204.62262
+
+
 def cents_bu_to_usd_t(cents_per_bu: float, commodity: str) -> float:
     """CBOT quote (US cents per bushel) -> USD per metric ton."""
     return cents_per_bu * BU_PER_TON[commodity] / 100.0
+
+
+def quote_to_usd_t(price: float, product: str) -> float:
+    """Any CBOT quote used here -> USD per metric ton.
+    corn/soybeans: cents/bu · soymeal: USD/short ton · soyoil: cents/lb."""
+    if product == "soymeal":
+        return price * SHORT_TONS_PER_TON
+    if product == "soyoil":
+        return price * LB_PER_TON / 100.0
+    return cents_bu_to_usd_t(price, product)
 
 
 @dataclass(frozen=True, order=True)
